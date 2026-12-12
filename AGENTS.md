@@ -80,7 +80,7 @@ directory with another agent session — parallel sessions on one checkout cause
 
 ```bash
 make wt-new SLUG=my-task                 # .claude/worktrees/my-task on branch feat/my-task
-                                         # copies .env, runs uv sync --extra dev --frozen
+                                         # links .env if available, runs uv sync --extra dev --frozen
 make wt-ls                               # list worktrees + merge status (dry-run)
 make wt-rm SLUG=my-task ARGS="--yes"     # teardown — refuses dirty or unmerged worktrees
 ```
@@ -92,7 +92,7 @@ base ref (3rd arg, default `origin/main`). Env knobs: `AIO_SKIP_SYNC=1`,
 | Script (`scripts/agent/`) | Purpose |
 |--------|---------|
 | `new-worktree.sh` | Bootstrap an isolated session worktree |
-| `provision-worktree.sh` | Provision an EXISTING worktree (.env, skills, .venv, fastabi) — shared by `new-worktree.sh` and `../xworker-bootstrap.sh` |
+| `provision-worktree.sh` | Provision an EXISTING worktree (.env symlink, skills, .venv, fastabi) — shared by `new-worktree.sh` and `../xworker-bootstrap.sh`; xworker `--no-env` sets `XWORKER_NO_ENV=1` to skip .env provisioning |
 | `rm-worktree.sh` | Safe teardown — only clean + merged worktrees, squash-merge aware, integration branches protected |
 | `preflight.sh` | Run BEFORE starting: env, deps, imports, test collection, fastabi status |
 | `validate_fast.sh` | The DONE gate (`make validate`) — ruff, format, import-lint, mypy --strict, full pytest |

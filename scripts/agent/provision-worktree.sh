@@ -7,6 +7,7 @@ set -euo pipefail
 # Usage: scripts/agent/provision-worktree.sh <worktree-dir>
 #
 # Env:
+#   XWORKER_NO_ENV=1     skip .env provisioning without touching existing files
 #   AIO_SKIP_SYNC=1      skip the per-worktree `uv sync`
 #   AIO_BUILD_FASTABI=1  build the Rust extension (needs the Rust toolchain)
 #
@@ -29,14 +30,11 @@ MAIN_ROOT="$(dirname "$GIT_COMMON_DIR")"
 cd "$WT_DIR"
 
 
-# Untracked root config (.env) lives only in the primary checkout. Symlink
-# rather than copy: a copy is a snapshot, so a key added to the root .env after
-# this worktree was created never reaches it (silently, as a missing-key error
-# in a session that "has" a .env). ConfigurationManager reads the file by path,
-# so a symlink is indistinguishable to it. It stays gitignored either way.
-# Machine-level credentials belong in ~/.aiochainscan/.env instead — the config
-# manager reads that for every cwd, so no worktree plumbing is involved at all.
-if [[ -L .env ]]; then
+# Link the primary .env so worktrees see later key changes without copying secrets.
+# ConfigurationManager can read ~/.aiochainscan/.env without a worktree link.
+if [[ "${XWORKER_NO_ENV:-0}" == "1" ]]; then
+	echo "==> Skipping .env provisioning (XWORKER_NO_ENV=1)."
+elif [[ -L .env ]]; then
 	: # already linked by an earlier caller
 elif [[ -f "$MAIN_ROOT/.env" ]]; then
 	echo "==> Linking .env from primary checkout..."
