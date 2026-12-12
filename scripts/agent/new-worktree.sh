@@ -2,6 +2,7 @@
 set -euo pipefail
 
 # new-worktree.sh — bootstrap an isolated git worktree for one coding-agent session.
+# Provisioning symlinks the primary checkout's .env when available by default.
 #
 # One agent == one worktree == one branch. main stays checked out only in the
 # primary clone; agents never switch branches or stash to share a directory.
