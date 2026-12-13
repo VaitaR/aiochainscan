@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -15,42 +16,19 @@ class TestAioLimiterAdapter:
     """Tests for the AioLimiterAdapter class."""
 
     @pytest.mark.asyncio
-    async def test_basic_acquire_works(self) -> None:
-        """Test that basic acquire completes without error."""
-        limiter = AioLimiterAdapter(max_rate=10.0, time_period=1.0)
-        # Should complete without raising
-        await limiter.acquire('test_key')
-
-    @pytest.mark.asyncio
-    async def test_default_key_uses_default_limiter(self) -> None:
-        """Test that default key parameter uses the default limiter."""
-        limiter = AioLimiterAdapter(max_rate=10.0, time_period=1.0)
-        # Both should work without error
-        await limiter.acquire()
-        await limiter.acquire()
-        # Check internal state - should have 'default' key
-        assert 'default' in limiter._limiters
-
-    @pytest.mark.asyncio
-    async def test_key_isolation(self) -> None:
-        """Test that different keys have isolated rate limiters."""
-        # Create a limiter with very restrictive rate (1 request per second)
-        limiter = AioLimiterAdapter(max_rate=1.0, time_period=1.0)
-
-        # Acquire for key_a
-        await limiter.acquire('key_a')
-
-        # key_b should not be blocked by key_a's acquisition
-        start = time.monotonic()
-        await limiter.acquire('key_b')
-        elapsed = time.monotonic() - start
-
-        # key_b should acquire almost immediately (not waiting for key_a's rate limit)
-        assert elapsed < 0.1, f'key_b was blocked for {elapsed}s, expected < 0.1s'
-
-        # Verify both limiters exist
-        assert 'key_a' in limiter._limiters
-        assert 'key_b' in limiter._limiters
+    async def test_default_budget_is_shared_and_named_keys_are_independent(self) -> None:
+        limiter = AioLimiterAdapter(max_burst=1.0)
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, 'time', return_value=loop.time()):
+            await limiter.acquire()
+            async with asyncio.TaskGroup() as group:
+                default = group.create_task(limiter.acquire('default'))
+                first = group.create_task(limiter.acquire('key_a'))
+                second = group.create_task(limiter.acquire('key_b'))
+                await asyncio.sleep(0)  # Give every acquisition one turn without refilling.
+                assert not default.done()
+                assert first.done() and second.done()
+                default.cancel()
 
     @pytest.mark.asyncio
     async def test_rate_limiting_throttles_requests(self) -> None:

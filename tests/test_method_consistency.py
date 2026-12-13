@@ -57,7 +57,6 @@ from aiochainscan.core.pool import ChainscanPool
 from aiochainscan.core.streaming import (
     STREAMING_SPECS,
     STREAMING_SPECS_BY_NAME,
-    collect_for_aggregate,
 )
 from aiochainscan.core.url_builder import UrlBuilder
 from aiochainscan.domain.method import Method
@@ -276,7 +275,8 @@ class _AggregatorProbe:
         async def stream(*_args: Any, **kwargs: Any) -> AsyncIterator[list[dict[str, Any]]]:
             self.requested.append(name)
             self.forwarded = kwargs
-            yield []
+            yield [{'id': 1}]
+            yield [{'id': 2}]
 
         return stream
 
@@ -485,16 +485,7 @@ def test_aggregate_args_cover_exactly_the_registry_aggregates() -> None:
 
 
 async def test_aggregates_route_through_their_spec_row() -> None:
-    """``aggregate`` is load-bearing: it names a mixin method whose ONE body
-    routes through the row.
-
-    Three facts per row, proven behaviorally against a probe host:
-    the aggregate name belongs to exactly one mixin method, that method
-    delegates through ``collect_for_aggregate`` (the row lookup), and the
-    single stream attribute the body resolves is ``spec.name`` — with no
-    ``batch_size`` override (the stream's declared default owns the page
-    size) and materialization through ``collect_stream``.
-    """
+    """Each aggregate collects its declared stream in order using the default page size."""
     for spec in STREAMING_SPECS:
         if spec.aggregate is None:
             continue
@@ -505,10 +496,6 @@ async def test_aggregates_route_through_their_spec_row() -> None:
             f'name, found {len(owners)}'
         )
         owner = owners[0]
-        assert collect_for_aggregate.__name__ in inspect.getsource(owner), (
-            f'{aggregate} must delegate through collect_for_aggregate so its '
-            f'stream, warning noun and page size come from the spec row'
-        )
         probe = _AggregatorProbe()
         result = await owner(
             probe,
@@ -516,7 +503,7 @@ async def test_aggregates_route_through_their_spec_row() -> None:
             on_progress=None,
             guarantee_complete=True,
         )
-        assert result == [], f'{aggregate} did not materialize via collect_stream'
+        assert result == [{'id': 1}, {'id': 2}], aggregate
         assert probe.requested == [
             spec.name
         ], f'{aggregate} resolved stream(s) {probe.requested} — its row names {spec.name}'

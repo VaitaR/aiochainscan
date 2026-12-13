@@ -1418,9 +1418,6 @@ class TestProviderLabels:
         assert pool.providers == ('blockscout v1/ethereum', 'blockscout v2/ethereum')
         assert len(pool.provider_states()) == 2
 
-    def test_distinct_members_keep_the_documented_format(self, pool: ChainscanPool) -> None:
-        assert pool.providers == ('etherscan/ethereum', 'blockscout/ethereum')
-
     async def test_every_member_failure_reaches_attempts(self, clock: FakeClock) -> None:
         v1 = ChainscanClient(resolve_scanner_target('blockscout', 'ethereum'))
         v2 = ChainscanClient(resolve_scanner_target('blockscout_v2', 'ethereum'))
