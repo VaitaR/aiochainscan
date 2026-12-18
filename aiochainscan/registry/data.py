@@ -23,43 +23,45 @@ from typing import Any
 # UrlBuilder registry-backed topology
 # ---------------------------------------------------------------------------
 
-URL_BUILDER_CHAIN_IDS: dict[tuple[str, str], str] = {
-    ('eth', 'main'): '1',
-    ('eth', 'goerli'): '5',
-    ('eth', 'sepolia'): '11155111',
-    ('eth', 'holesky'): '17000',
-    ('eth', 'test'): '5',
-    ('eth', 'ropsten'): '3',
-    ('eth', 'rinkeby'): '4',
-    ('eth', 'kovan'): '42',
-    ('optimism', 'main'): '10',
-    ('optimism', 'goerli'): '420',
-    ('optimism', 'test'): '420',
-    ('bsc', 'main'): '56',
-    ('bsc', 'test'): '97',
-    ('bsc', 'testnet'): '97',
-    ('polygon', 'main'): '137',
-    ('polygon', 'mumbai'): '80001',
-    ('polygon', 'test'): '80001',
-    ('polygon', 'testnet'): '80001',
-    ('arbitrum', 'main'): '42161',
-    ('arbitrum', 'nova'): '42170',
-    ('arbitrum', 'goerli'): '421613',
-    ('arbitrum', 'test'): '421613',
-    ('base', 'main'): '8453',
-    ('base', 'goerli'): '84531',
-    ('base', 'sepolia'): '84532',
-    ('linea', 'main'): '59144',
-    ('linea', 'test'): '59140',
-    ('gnosis', 'main'): '100',
-    ('gnosis', 'chiado'): '10200',
-    ('fantom', 'main'): '250',
-    ('fantom', 'test'): '4002',
-    ('fantom', 'testnet'): '4002',
-    ('mode', 'main'): '34443',
-    ('blast', 'main'): '81457',
-    ('blast', 'sepolia'): '168587773',
-}
+# (kind, local network, canonical chain name). Integers are reserved for URL-only chains.
+# A sequence keeps duplicate pairs visible to the builder.
+_URL_BUILDER_NETWORKS: tuple[tuple[str, str, str | int], ...] = (
+    ('eth', 'main', 'ethereum'),
+    ('eth', 'goerli', 'goerli'),
+    ('eth', 'sepolia', 'sepolia'),
+    ('eth', 'holesky', 'holesky'),
+    ('eth', 'test', 'goerli'),
+    ('eth', 'ropsten', 3),
+    ('eth', 'rinkeby', 4),
+    ('eth', 'kovan', 42),
+    ('optimism', 'main', 'optimism'),
+    ('optimism', 'goerli', 'optimism-goerli'),
+    ('optimism', 'test', 'optimism-goerli'),
+    ('bsc', 'main', 'bsc'),
+    ('bsc', 'test', 'bsc-testnet'),
+    ('bsc', 'testnet', 'bsc-testnet'),
+    ('polygon', 'main', 'polygon'),
+    ('polygon', 'mumbai', 'polygon-mumbai'),
+    ('polygon', 'test', 'polygon-mumbai'),
+    ('polygon', 'testnet', 'polygon-mumbai'),
+    ('arbitrum', 'main', 'arbitrum'),
+    ('arbitrum', 'nova', 42170),
+    ('arbitrum', 'goerli', 'arbitrum-goerli'),
+    ('arbitrum', 'test', 'arbitrum-goerli'),
+    ('base', 'main', 'base'),
+    ('base', 'goerli', 'base-goerli'),
+    ('base', 'sepolia', 'base-sepolia'),
+    ('linea', 'main', 'linea'),
+    ('linea', 'test', 'linea-testnet'),
+    ('gnosis', 'main', 'gnosis'),
+    ('gnosis', 'chiado', 'gnosis-chiado'),
+    ('fantom', 'main', 'fantom'),
+    ('fantom', 'test', 'fantom-testnet'),
+    ('fantom', 'testnet', 'fantom-testnet'),
+    ('mode', 'main', 'mode'),
+    ('blast', 'main', 'blast'),
+    ('blast', 'sepolia', 'blast-sepolia'),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1041,29 @@ def resolve_chain_id(chain: str | int) -> int:
             return chain_id
 
     raise ValueError(f'Unknown chain: {chain}')
+
+
+def _build_url_builder_chain_ids(
+    networks: tuple[tuple[str, str, str | int], ...],
+) -> dict[tuple[str, str], str]:
+    result: dict[tuple[str, str], str] = {}
+    for kind, network, chain in networks:
+        pair = (kind, network)
+        if not kind or not network or pair != (kind.strip().lower(), network.strip().lower()):
+            raise ValueError(f'Invalid UrlBuilder network: {pair}')
+        if pair in result:
+            raise ValueError(f'Duplicate UrlBuilder network: {pair}')
+        if isinstance(chain, int):
+            if chain in STANDARD_CHAINS or chain <= 0:
+                raise ValueError(f'Invalid URL-only chain ID for {pair}: {chain}')
+            chain_id = chain
+        else:
+            chain_id = resolve_chain_id(chain)
+        result[pair] = str(chain_id)
+    return result
+
+
+URL_BUILDER_CHAIN_IDS = _build_url_builder_chain_ids(_URL_BUILDER_NETWORKS)
 
 
 def get_chain_info(chain_id: int) -> dict[str, Any]:

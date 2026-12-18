@@ -62,7 +62,13 @@ from ..domain.normalize import (
 )
 from ..exceptions import ChainscanClientError, MethodNotDeclaredError
 from ..scanners import SCANNER_REGISTRY, chains_served_by
-from .cursors import decode_tool_cursor, encode_cursor
+from .cursors import (
+    InvalidCursorError,
+    decode_page_cursor,
+    encode_cursor,
+    encode_replay,
+    page_fingerprint,
+)
 from .envelope import (
     STRING_TRUNCATION_LIMIT,
     NextCall,
@@ -448,7 +454,7 @@ async def _fetch_verified_abi(client: ChainscanClient, contract: str) -> Verifie
 # :func:`scanner_cursor_keys` unions those declarations over the registered
 # scanners that serve a method. Anything else inside a cursor token — notably
 # resource-identity params such as ``address``, ``contract_address``,
-# ``module`` or ``action`` — is rejected by ``decode_tool_cursor``: a cursor
+# ``module`` or ``action`` — is rejected by ``decode_page_cursor``: a cursor
 # may only advance pagination, never re-target the query (see
 # ``aiochainscan.mcp.cursors`` for the model).
 
@@ -472,27 +478,6 @@ def scanner_cursor_keys(method: Method) -> frozenset[str]:
     return frozenset(keys)
 
 
-def _pagination(
-    *,
-    tool: str,
-    items_shown: int,
-    scanner_cursor: dict[str, Any] | None,
-    total: int | None,
-    next_params: dict[str, Any],
-) -> Pagination | None:
-    """Build the pagination block when more data is available."""
-    if scanner_cursor is None:
-        return None
-    token = encode_cursor({'tool': tool, 'cursor': scanner_cursor})
-    return Pagination(
-        has_more=True,
-        items_shown=items_shown,
-        next_cursor=token,
-        total=total,
-        next_call=NextCall(tool=tool, params={**next_params, 'cursor': token}),
-    )
-
-
 async def _fetch_curated_page(
     client: ChainscanClient,
     *,
@@ -501,20 +486,50 @@ async def _fetch_curated_page(
     cursor: str | None,
     page_size: int,
     first_page_params: dict[str, Any],
+    next_params: dict[str, Any],
     curate: Callable[[dict[str, Any]], dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """The shared paginated-tool skeleton, fetch half.
-
-    Merges the tool cursor into ``first_page_params`` (resource identity plus
-    the page-1 defaults a cursor may override), fetches one page and curates
-    at most ``page_size`` items. Returns the curated slice and the scanner
-    cursor for :func:`_pagination`.
-    """
-    params = dict(first_page_params)
+    total: int | None = None,
+) -> tuple[list[dict[str, Any]], Pagination | None]:
+    """Fetch once. Only advance the scanner after displaying its entire page."""
+    target = {
+        **next_params,
+        'provider': client.scanner_name,
+        'version': client.scanner_version,
+        'network': client.network,
+    }
+    current: dict[str, Any] = {}
+    start = 0
+    expected = None
     if cursor is not None:
-        params.update(decode_tool_cursor(cursor, tool, scanner_cursor_keys(method)))
-    items, scanner_cursor = await client.fetch_page(method, params)
-    return [curate(item) for item in items[:page_size]], scanner_cursor
+        current, start, expected = decode_page_cursor(
+            cursor, tool, scanner_cursor_keys(method), target
+        )
+    items, following = await client.fetch_page(method, {**first_page_params, **current})
+
+    def fingerprint() -> str:
+        if method is Method.ACCOUNT_TRANSACTIONS:
+            # Confirmations advance with the chain tip without changing the displayed transaction.
+            stable = [{k: v for k, v in item.items() if k != 'confirmations'} for item in items]
+            return page_fingerprint(stable, following)
+        return page_fingerprint(items, following)
+
+    stop = start + page_size
+    if expected is not None and (start >= len(items) or expected != fingerprint()):
+        raise InvalidCursorError('Scanner page changed. Omit the cursor to start over.')
+    shown = [curate(item) for item in items[start:stop]]
+    if stop < len(items):
+        token = encode_replay(tool, target, current, stop, expected or fingerprint())
+    elif following is not None:
+        token = encode_cursor({'tool': tool, 'cursor': following})
+    else:
+        return shown, None
+    return shown, Pagination(
+        has_more=True,
+        items_shown=len(shown),
+        next_cursor=token,
+        total=total,
+        next_call=NextCall(tool=tool, params={**next_params, 'cursor': token}),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -651,23 +666,17 @@ async def get_transactions(
         )
 
     page_size = clamp_page_size(limit)
-    transactions, scanner_cursor = await _fetch_curated_page(
+    transactions, pagination = await _fetch_curated_page(
         client,
         method=Method.ACCOUNT_TRANSACTIONS,
         tool='get_transactions',
         cursor=cursor,
         page_size=page_size,
         first_page_params={'address': wallet, 'page': 1, 'offset': page_size},
+        next_params=_next_call_params(chain, scanner, address=address, limit=page_size),
         curate=lambda item: _curate_transaction(item, client.currency),
     )
 
-    pagination = _pagination(
-        tool='get_transactions',
-        items_shown=len(transactions),
-        scanner_cursor=scanner_cursor,
-        total=None,
-        next_params=_next_call_params(chain, scanner, address=address, limit=page_size),
-    )
     notes: list[str] | None = None
     if not transactions:
         notes = [f'No transactions found for {wallet} on this scanner/page window.']
@@ -809,21 +818,15 @@ async def get_token_portfolio(
         )
 
     page_size = clamp_page_size(limit)
-    tokens, scanner_cursor = await _fetch_curated_page(
+    tokens, pagination = await _fetch_curated_page(
         client,
         method=Method.ACCOUNT_TOKEN_PORTFOLIO,
         tool='get_token_portfolio',
         cursor=cursor,
         page_size=page_size,
         first_page_params={'address': wallet, 'page': 1, 'offset': page_size},
-        curate=_token_fields,
-    )
-    pagination = _pagination(
-        tool='get_token_portfolio',
-        items_shown=len(tokens),
-        scanner_cursor=scanner_cursor,
-        total=None,
         next_params=_next_call_params(chain, scanner, address=address, limit=page_size),
+        curate=_token_fields,
     )
     return build_tool_response(
         data={
@@ -920,13 +923,17 @@ async def get_token_holders(
             total = None
 
     page_size = clamp_page_size(limit)
-    holders, scanner_cursor = await _fetch_curated_page(
+    holders, pagination = await _fetch_curated_page(
         client,
         method=Method.TOKEN_HOLDERS,
         tool='get_token_holders',
         cursor=cursor,
         page_size=page_size,
         first_page_params={'contract_address': token, 'page': 1, 'offset': page_size},
+        next_params=_next_call_params(
+            chain, scanner, token_address=token_address, limit=page_size
+        ),
+        total=total,
         curate=partial(_holder_entry, decimals=decimals),
     )
 
@@ -953,15 +960,6 @@ async def get_token_holders(
     if not holders:
         notes.append(f'No holders returned for {token} on this page.')
 
-    pagination = _pagination(
-        tool='get_token_holders',
-        items_shown=len(holders),
-        scanner_cursor=scanner_cursor,
-        total=total,
-        next_params=_next_call_params(
-            chain, scanner, token_address=token_address, limit=page_size
-        ),
-    )
     return build_tool_response(
         data=data,
         notes=notes or None,

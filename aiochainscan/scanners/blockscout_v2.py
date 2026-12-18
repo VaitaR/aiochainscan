@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import re
 import urllib.parse
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..chain_registry import BLOCKSCOUT_INSTANCE_HOSTS, BLOCKSCOUT_SCANNER_NETWORKS
 from ..core.endpoint import EndpointSpec
 from ..core.url_builder import UrlBuilder
 from ..domain.method import Method
-from ..exceptions import ScannerArgumentError
+from ..exceptions import ChainscanDataError, ScannerArgumentError
 from . import register_scanner
 from .base import Scanner, holder_item, translate_unexpected_errors
 
@@ -271,6 +272,23 @@ def _parse_token_holder_count(response: dict[str, Any]) -> int:
         return 0
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PagedEndpoint(EndpointSpec):
+    cursor_keys: frozenset[str]
+
+    def __post_init__(self) -> None:
+        # Cursor fields are wire names, never resource identities or filters.
+        reserved = {
+            *self.param_map,
+            *self.param_map.values(),
+            *self.query,
+            *_PATH_PLACEHOLDER.findall(self.path),
+        }
+        if self.cursor_keys & reserved:
+            raise ValueError(f'Cursor conflicts with a parameter of {self.path}')
+        self.param_map.update({key: key for key in self.cursor_keys})
+
+
 @register_scanner
 class BlockScoutV2Scanner(Scanner):
     """
@@ -302,25 +320,6 @@ class BlockScoutV2Scanner(Scanner):
     # ``fetch_page`` follows the server's ``next_page_params`` to exhaustion,
     # so there is no page/offset result window to overflow (see base class).
     result_window = None
-
-    # Cursor vocabulary per paginated endpoint: the keys BlockScout returns in
-    # ``next_page_params`` for that endpoint (the same fields the SPECS'
-    # ``param_map`` entries declare for cursor threading below). Declared once
-    # here — where the cursor is produced — so the MCP cursor whitelist derives
-    # these server-controlled key names instead of hand-copying them
-    # (``Scanner.cursor_keys`` stays empty: the dialect differs per endpoint).
-    CURSOR_KEYS: ClassVar[dict[Method, frozenset[str]]] = {
-        Method.ACCOUNT_TRANSACTIONS: frozenset({'block_number', 'index', 'items_count'}),
-        Method.ACCOUNT_INTERNAL_TXS: frozenset(
-            {'block_number', 'index', 'items_count', 'transaction_index'}
-        ),
-        Method.ACCOUNT_ERC20_TRANSFERS: frozenset({'block_number', 'index'}),
-        Method.ACCOUNT_TOKEN_PORTFOLIO: frozenset({'fiat_value', 'items_count', 'token', 'value'}),
-        Method.ACCOUNT_NFT_PORTFOLIO: frozenset(
-            {'items_count', 'token_contract_address_hash', 'token_id', 'token_type'}
-        ),
-        Method.TOKEN_HOLDERS: frozenset({'address_hash', 'items_count', 'value'}),
-    }
 
     # Declared from the same host table ``BASE_URLS`` is built from: an alias
     # this scanner can resolve to an instance is one it declares. Hand-listing
@@ -355,26 +354,22 @@ class BlockScoutV2Scanner(Scanner):
             requires_api_key=False,
             unknown_params='drop',
         ),
-        Method.ACCOUNT_TOKEN_PORTFOLIO: EndpointSpec(
+        Method.ACCOUNT_TOKEN_PORTFOLIO: _PagedEndpoint(
             http_method='GET',
             path='/api/v2/addresses/{address}/tokens',
             query={'type': 'ERC-20'},
             param_map={'address': 'address'},
+            cursor_keys=frozenset({'fiat_value', 'items_count', 'token', 'value'}),
             parser=_parse_token_portfolio,
             requires_api_key=False,
             unknown_params='drop',
         ),
-        Method.ACCOUNT_TRANSACTIONS: EndpointSpec(
+        Method.ACCOUNT_TRANSACTIONS: _PagedEndpoint(
             http_method='GET',
             path='/api/v2/addresses/{address}/transactions',
             query={},
-            param_map={
-                'address': 'address',
-                # BlockScout returns these fields in next_page_params.
-                'block_number': 'block_number',
-                'index': 'index',
-                'items_count': 'items_count',
-            },
+            param_map={'address': 'address'},
+            cursor_keys=frozenset({'block_number', 'index', 'items_count'}),
             parser=_parse_transactions,
             requires_api_key=False,
             unknown_params='drop',
@@ -397,17 +392,12 @@ class BlockScoutV2Scanner(Scanner):
             requires_api_key=False,
             unknown_params='drop',
         ),
-        Method.TOKEN_HOLDERS: EndpointSpec(
+        Method.TOKEN_HOLDERS: _PagedEndpoint(
             http_method='GET',
             path='/api/v2/tokens/{contract_address}/holders',
             query={},
-            param_map={
-                'contract_address': 'contract_address',
-                # BlockScout returns these fields in next_page_params.
-                'value': 'value',
-                'address_hash': 'address_hash',
-                'items_count': 'items_count',
-            },
+            param_map={'contract_address': 'contract_address'},
+            cursor_keys=frozenset({'address_hash', 'items_count', 'value'}),
             parser=_parse_token_holders,
             requires_api_key=False,
             unknown_params='drop',
@@ -421,36 +411,25 @@ class BlockScoutV2Scanner(Scanner):
             requires_api_key=False,
             unknown_params='drop',
         ),
-        Method.ACCOUNT_ERC20_TRANSFERS: EndpointSpec(
+        Method.ACCOUNT_ERC20_TRANSFERS: _PagedEndpoint(
             http_method='GET',
             path='/api/v2/addresses/{address}/token-transfers',
             # The endpoint mixes ERC-20/721/1155 transfers by default (see
             # docstring on _parse_token_transfers); this static filter is
             # what makes it ACCOUNT_ERC20_TRANSFERS rather than "all transfers".
             query={'type': 'ERC-20'},
-            param_map={
-                'address': 'address',
-                'contract_address': 'token',
-                # BlockScout returns these fields in next_page_params.
-                'index': 'index',
-                'block_number': 'block_number',
-            },
+            param_map={'address': 'address', 'contract_address': 'token'},
+            cursor_keys=frozenset({'block_number', 'index'}),
             parser=_parse_token_transfers,
             requires_api_key=False,
             unknown_params='drop',
         ),
-        Method.ACCOUNT_INTERNAL_TXS: EndpointSpec(
+        Method.ACCOUNT_INTERNAL_TXS: _PagedEndpoint(
             http_method='GET',
             path='/api/v2/addresses/{address}/internal-transactions',
             query={},
-            param_map={
-                'address': 'address',
-                # BlockScout returns these fields in next_page_params.
-                'index': 'index',
-                'block_number': 'block_number',
-                'transaction_index': 'transaction_index',
-                'items_count': 'items_count',
-            },
+            param_map={'address': 'address'},
+            cursor_keys=frozenset({'block_number', 'index', 'items_count', 'transaction_index'}),
             parser=_parse_internal_transactions,
             requires_api_key=False,
             unknown_params='drop',
@@ -478,22 +457,24 @@ class BlockScoutV2Scanner(Scanner):
             requires_api_key=False,
             unknown_params='drop',
         ),
-        Method.ACCOUNT_NFT_PORTFOLIO: EndpointSpec(
+        Method.ACCOUNT_NFT_PORTFOLIO: _PagedEndpoint(
             http_method='GET',
             path='/api/v2/addresses/{address}/nft',
             query={},
-            param_map={
-                'address': 'address',
-                # BlockScout returns these fields in next_page_params.
-                'token_type': 'token_type',
-                'token_contract_address_hash': 'token_contract_address_hash',
-                'token_id': 'token_id',
-                'items_count': 'items_count',
-            },
+            param_map={'address': 'address'},
+            cursor_keys=frozenset(
+                {'items_count', 'token_contract_address_hash', 'token_id', 'token_type'}
+            ),
             parser=_parse_nft_portfolio,
             requires_api_key=False,
             unknown_params='drop',
         ),
+    }
+
+    CURSOR_KEYS: ClassVar[dict[Method, frozenset[str]]] = {
+        method: spec.cursor_keys
+        for method, spec in SPECS.items()
+        if isinstance(spec, _PagedEndpoint)
     }
 
     def __init__(
@@ -622,16 +603,24 @@ class BlockScoutV2Scanner(Scanner):
         else:
             items, next_cursor = [], None
 
-        cursor = dict(next_cursor) if next_cursor else {}
-        # A remote cursor is opaque pagination state, but it must never be
-        # allowed to replace resource identity embedded in this endpoint's
-        # path (for example, switching the requested address on page two).
-        for public_name, scanner_name in spec.param_map.items():
-            if f'{{{public_name}}}' in spec.path:
-                cursor.pop(public_name, None)
-                cursor.pop(scanner_name, None)
+        return list(items) if items else [], self._page_cursor(method, next_cursor)
 
-        return list(items) if items else [], cursor or None
+    @classmethod
+    def _page_cursor(cls, method: Method, remote: Any) -> dict[str, Any] | None:
+        if remote is None or remote == {}:
+            return None
+        if not isinstance(remote, dict):
+            raise ChainscanDataError('BlockScout next_page_params must be an object')
+
+        allowed = cls.cursor_keys_for(method)
+        cursor = {
+            key: value for key, value in remote.items() if key in allowed and value is not None
+        }
+        if not cursor or not all(
+            isinstance(value, str | int | float) for value in cursor.values()
+        ):
+            raise ChainscanDataError(f'Unusable BlockScout next_page_params for {method.name}')
+        return cursor
 
     # ========================================================================
     # Scanner-port methods (explicit dependencies, see docstrings)

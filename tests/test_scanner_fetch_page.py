@@ -26,7 +26,7 @@ from aiochainscan.constants import (
 )
 from aiochainscan.core.client import ChainscanClient
 from aiochainscan.domain.method import Method
-from aiochainscan.exceptions import ChainscanNetworkError
+from aiochainscan.exceptions import ChainscanDataError, ChainscanNetworkError
 from aiochainscan.scanners.base import Scanner
 from aiochainscan.scanners.blockscout_v1 import BlockScoutV1
 from aiochainscan.scanners.blockscout_v2 import BlockScoutV2Scanner
@@ -306,27 +306,101 @@ class TestBlockScoutV2FetchPage:
             assert cursor is None, f'expected None cursor for {body}'
 
     @pytest.mark.asyncio
-    async def test_merged_cursor_reaches_next_request_query_params(self) -> None:
+    @pytest.mark.parametrize(
+        ('method', 'continuation'),
+        [
+            (Method.ACCOUNT_TRANSACTIONS, {'block_number': 5, 'index': 1, 'items_count': 50}),
+            (
+                Method.ACCOUNT_INTERNAL_TXS,
+                {'block_number': 5, 'index': 1, 'items_count': 50, 'transaction_index': 0},
+            ),
+            (Method.ACCOUNT_ERC20_TRANSFERS, {'block_number': 5, 'index': 0}),
+            (
+                Method.ACCOUNT_TOKEN_PORTFOLIO,
+                {'fiat_value': '1234.56', 'items_count': 50, 'token': '0xdef', 'value': 0},
+            ),
+            (
+                Method.ACCOUNT_NFT_PORTFOLIO,
+                {
+                    'items_count': 50,
+                    'token_contract_address_hash': '0xdef',
+                    'token_id': 0,
+                    'token_type': 'ERC-721',
+                },
+            ),
+            (Method.TOKEN_HOLDERS, {'address_hash': '0xdef', 'items_count': 50, 'value': '10'}),
+        ],
+    )
+    async def test_merged_cursor_reaches_next_request_query_params(
+        self, method: Method, continuation: dict[str, Any]
+    ) -> None:
+        params = {'address': '0xabc'}
+        filters = {}
+        first, second = {'hash': '0x1'}, {'hash': '0x2'}
+        if method is Method.TOKEN_HOLDERS:
+            params = {'contract_address': '0xabc'}
+            first = {'address': '0x' + '1' * 40, 'value': '10'}
+            second = {'address': '0x' + '2' * 40, 'value': '9'}
+        elif method is Method.ACCOUNT_ERC20_TRANSFERS:
+            params['contract_address'] = '0xdef'
+            filters = {'type': 'ERC-20', 'token': '0xdef'}
+        elif method is Method.ACCOUNT_TOKEN_PORTFOLIO:
+            filters = {'type': 'ERC-20'}
         net = FakeNetwork(
             [
-                {
-                    'items': [{'hash': '0x1'}],
-                    'next_page_params': {'block_number': 5, 'index': 1},
-                },
-                {'items': [{'hash': '0x2'}], 'next_page_params': None},
+                {'items': [first], 'next_page_params': continuation},
+                {'items': [second], 'next_page_params': None},
             ]
         )
         scanner = _blockscout_scanner(net)
+        assert scanner.cursor_keys_for(method) == continuation.keys()
+        items, cursor = await scanner.fetch_page(method, params)
+        assert items == [first]
+        assert cursor == continuation
+        items, cursor2 = await scanner.fetch_page(method, {**params, **cursor})
 
-        params: dict[str, Any] = {'address': '0xabc'}
-        _, cursor = await scanner.fetch_page(Method.ACCOUNT_TRANSACTIONS, params)
-        assert cursor is not None
-        params = {**params, **cursor}
-        items, cursor2 = await scanner.fetch_page(Method.ACCOUNT_TRANSACTIONS, params)
-
-        assert items == [{'hash': '0x2'}]
+        assert items == [second]
         assert cursor2 is None
-        assert net.calls[1]['params'] == {'block_number': 5, 'index': 1}
+        assert net.calls[0]['params'] == (filters or None)
+        assert net.calls[1]['url'] == net.calls[0]['url']
+        assert net.calls[1]['params'] == {**filters, **continuation}
+
+    @pytest.mark.asyncio
+    async def test_portfolio_cursor_keeps_only_declared_fields(self) -> None:
+        remote = {
+            'fiat_value': '1234.56',
+            'id': 123,
+            'value': False,
+            'token': None,
+            'type': 'ERC-721',
+            'address': '0xattacker',
+        }
+        net = FakeNetwork([{'items': [{}], 'next_page_params': remote}, {'items': []}])
+        scanner = _blockscout_scanner(net)
+        method = Method.ACCOUNT_TOKEN_PORTFOLIO
+        params = {'address': '0xabc'}
+        _, cursor = await scanner.fetch_page(method, params)
+        assert cursor == {'fiat_value': '1234.56', 'value': False}
+        await scanner.fetch_page(method, {**params, **cursor})
+        assert net.calls[1]['url'].endswith('/api/v2/addresses/0xabc/tokens')
+        assert net.calls[1]['params'] == {
+            'type': 'ERC-20',
+            'fiat_value': '1234.56',
+            'value': False,
+        }
+        assert net.calls[1]['params']['value'] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'remote', [{'id': 123}, {'address': '0xother'}, {'value': None}, {'value': [1]}, 'bad']
+    )
+    async def test_unreplayable_portfolio_cursor_fails_before_replay(self, remote: Any) -> None:
+        net = FakeNetwork([{'items': [{}], 'next_page_params': remote}])
+        with pytest.raises(ChainscanDataError, match='next_page_params'):
+            await _blockscout_scanner(net).fetch_page(
+                Method.ACCOUNT_TOKEN_PORTFOLIO, {'address': '0xabc'}
+            )
+        assert len(net.calls) == 1
 
     @pytest.mark.asyncio
     async def test_remote_cursor_cannot_replace_path_address(self) -> None:

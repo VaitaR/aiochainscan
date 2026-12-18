@@ -56,6 +56,8 @@ from aiochainscan.chain_registry import (
     resolve_scanner_target,
 )
 from aiochainscan.config import ConfigurationManager
+from aiochainscan.core.url_builder import UrlBuilder
+from aiochainscan.registry import data, resolve
 from aiochainscan.scanners import get_scanner_class
 
 KEY_ENV_VARS = (
@@ -396,6 +398,34 @@ class TestUrlBuilderChainIdCrossCheck:
     'main' means *that kind's* mainnet and 'goerli' under the 'base' kind is
     base-goerli, not ethereum's — so only two row families have a global
     chain-spelling reading and only those are cross-checked here."""
+
+    def test_signing_follows_canonical_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        chains = STANDARD_CHAINS.copy()
+        chains[999991] = chains.pop(84531)
+        monkeypatch.setattr(data, 'STANDARD_CHAINS', chains)
+        rebuilt = data._build_url_builder_chain_ids(data._URL_BUILDER_NETWORKS)
+        monkeypatch.setattr(resolve, 'URL_BUILDER_CHAIN_IDS', rebuilt)
+        params, _ = UrlBuilder('', 'base', 'goerli').filter_and_sign({}, {})
+        assert params['chainid'] == '999991'
+
+    def test_conflicting_dialect_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='base.*goerli'):
+            data._build_url_builder_chain_ids(
+                (('base', 'goerli', 'base-goerli'), ('base', 'goerli', 'goerli'))
+            )
+
+    @pytest.mark.parametrize('network', ['', ' Goerli '])
+    def test_invalid_network_is_rejected(self, network: str) -> None:
+        with pytest.raises(ValueError, match='Invalid UrlBuilder network'):
+            data._build_url_builder_chain_ids((('base', network, 'base-goerli'),))
+
+    def test_standard_id_cannot_be_repeated_as_url_only(self) -> None:
+        with pytest.raises(ValueError, match='Invalid URL-only chain ID'):
+            data._build_url_builder_chain_ids((('base', 'goerli', 84531),))
+
+    def test_unknown_chain_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='missing-chain'):
+            data._build_url_builder_chain_ids((('base', 'goerli', 'missing-chain'),))
 
     @pytest.mark.parametrize(
         ('kind', 'network'),

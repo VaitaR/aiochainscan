@@ -44,6 +44,11 @@ scanner that lacks an endpoint), `instructions` bridge to the next call, and
 paginated tools ship a ready-to-execute `pagination.next_call` — the agent
 never has to understand cursor internals.
 
+Follow `next_call.params` unchanged. When a provider returns more items than
+fit, the next call re-fetches that page and resumes at the first unshown item.
+If the page changed or the server restarted mid-page, start over without the
+cursor. Pagination does not provide a snapshot across provider pages.
+
 Tools take a `chain` parameter (name, numeric ID, or a self-hosted instance
 URL) and an optional `scanner` override. The default scanner is keyless
 `blockscout` (`AIOCHAINSCAN_MCP_SCANNER` env override); `etherscan` covers

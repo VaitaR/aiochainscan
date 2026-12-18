@@ -6,9 +6,8 @@ merged into the next request) in a Base64URL token the agent never needs to
 interpret: responses carry a ready-to-use ``next_call`` with the token already
 substituted, so the LLM does not have to understand any pagination schema.
 
-Security model (deliberate, see :func:`decode_tool_cursor`): the token is an
-unsigned Base64URL-encoded JSON payload — anyone can forge one. The damage a
-forged token can do is bounded by TWO mechanisms applied at merge time:
+Scanner-only cursors remain unsigned for compatibility. Two checks apply
+before merging any scanner state:
 
 1. **Tool binding** — every token records the tool that issued it; a token
    presented to a different tool is rejected.
@@ -17,18 +16,17 @@ forged token can do is bounded by TWO mechanisms applied at merge time:
    params (address/module/action/contract) can never be overridden by a
    cursor, so a forged token cannot re-target a query.
 
-An HMAC signature would add little for a stdio server: the "secret" would
-live in the same process (and thus be readable by the same attacker), so
-binding + whitelist is the honest boundary here. That reasoning is what a
-remote transport would invalidate — once ``mcp_server`` is reachable over the
-network, the token crosses a trust boundary and signing it stops being
-redundant. Tokens are versioned (``v``) so the format can evolve.
+Only an authenticated replay may skip items within a scanner page. Its MAC
+binds the position and page fingerprint to the original request in this stdio
+process. Restarting the process invalidates replays, not scanner-only cursors.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import hmac
+import secrets
 from collections.abc import Iterable
 from typing import Any
 
@@ -68,10 +66,10 @@ def decode_cursor(token: str) -> dict[str, Any]:
             cursor") for the agent.
     """
     if not token:
-        raise InvalidCursorError('Cursor cannot be empty.')
+        raise InvalidCursorError('Cursor cannot be empty. Omit the cursor to start over.')
     try:
         padded = token + '=' * (-len(token) % 4)
-        payload = orjson.loads(base64.urlsafe_b64decode(padded.encode('ascii')))
+        payload = orjson.loads(base64.b64decode(padded, altchars=b'-_', validate=True))
     except (
         ValueError,
         TypeError,
@@ -121,7 +119,12 @@ def decode_tool_cursor(
         InvalidCursorError: On malformed tokens, tool mismatch or
             non-whitelisted cursor keys.
     """
-    payload = decode_cursor(token)
+    return _validate_tool_cursor(decode_cursor(token), tool, allowed_keys)
+
+
+def _validate_tool_cursor(
+    payload: dict[str, Any], tool: str, allowed_keys: Iterable[str]
+) -> dict[str, Any]:
     if payload.get('tool') != tool:
         raise InvalidCursorError(
             f'Cursor was not issued by {tool!r}. Make a new request without the cursor '
@@ -142,6 +145,56 @@ def decode_tool_cursor(
             'Make a new request without the cursor to start over.'
         )
     return dict(cursor)
+
+
+_REPLAY_KEY = secrets.token_bytes(32)
+_RESTART = 'Invalid or expired replay cursor. Make a new request without the cursor to start over.'
+
+
+def _digest(value: Any) -> str:
+    data = orjson.dumps(value, option=orjson.OPT_SORT_KEYS)
+    return hmac.digest(_REPLAY_KEY, data, 'sha256').hex()
+
+
+def page_fingerprint(items: list[dict[str, Any]], following: dict[str, Any] | None) -> str:
+    return _digest([items, following])
+
+
+def encode_replay(
+    tool: str,
+    target: dict[str, Any],
+    cursor: dict[str, Any],
+    position: int,
+    fingerprint: str,
+) -> str:
+    state = {'tool': tool, 'cursor': cursor, 'position': position, 'fingerprint': fingerprint}
+    return encode_cursor({**state, 'mac': _digest([target, state])})
+
+
+def decode_page_cursor(
+    token: str, tool: str, allowed_keys: Iterable[str], target: dict[str, Any]
+) -> tuple[dict[str, Any], int, str | None]:
+    payload = decode_cursor(token)
+    cursor = _validate_tool_cursor(payload, tool, allowed_keys)
+    if set(payload) == {'v', 'tool', 'cursor'} and cursor:
+        return cursor, 0, None
+    if set(payload) != {'v', 'tool', 'cursor', 'position', 'fingerprint', 'mac'}:
+        raise InvalidCursorError(_RESTART)
+    mac = payload.pop('mac')
+    del payload['v']
+    position = payload['position']
+    fingerprint = payload['fingerprint']
+    if (
+        not isinstance(position, int)
+        or isinstance(position, bool)
+        or position <= 0
+        or not isinstance(fingerprint, str)
+        or not isinstance(mac, str)
+        or not mac.isascii()
+        or not hmac.compare_digest(mac, _digest([target, payload]))
+    ):
+        raise InvalidCursorError(_RESTART)
+    return cursor, position, fingerprint
 
 
 def unwrap_scanner_cursor(token: str) -> dict[str, Any]:
