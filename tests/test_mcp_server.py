@@ -29,6 +29,7 @@ from aiochainscan.chain_registry import (
     DEFAULT_SCANNER_VERSIONS,
     resolve_scanner_target,
 )
+from aiochainscan.core.client import ChainscanClient
 from aiochainscan.core.endpoint import EndpointSpec
 from aiochainscan.domain.method import Method
 from aiochainscan.exceptions import ChainscanClientApiError
@@ -47,6 +48,7 @@ from aiochainscan.mcp.envelope import (
     truncate_long_strings,
 )
 from aiochainscan.scanners import SCANNER_REGISTRY, Scanner, get_scanner_class, register_scanner
+from tests.conftest import FakeNetwork
 
 WALLET = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed'
 WALLET_OTHER = '0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359'
@@ -98,6 +100,8 @@ class StubClient:
     def __init__(self, *, currency: str = 'ETH') -> None:
         self.currency = currency
         self.scanner_name = 'blockscout'
+        self.scanner_version = 'v1'
+        self.network = 'ethereum'
         self.get_balance = _AsyncReturner('1500000000000000000')
         self.get_transactions = _AsyncReturner([])
         self.get_transaction = _AsyncReturner({})
@@ -625,6 +629,137 @@ class TestGetAddressOverview:
         assert response.data['tokens'] == []
 
 
+class TestCuratedPageResume:
+    async def test_nodereal_terminal_suffix(self) -> None:
+        details = [{'tokenSymbol': f'private-{i}', 'tokenBalance': str(i)} for i in range(21)]
+        net = FakeNetwork(response={'totalCount': '0x15', 'details': details})
+        client = ChainscanClient(provider='nodereal', chain='bsc', api_key='test-key', network=net)
+        first = await mcp_tools.get_token_portfolio(
+            client, WALLET, limit=20, chain='bsc', scanner='nodereal'
+        )
+        assert len(net.calls) == 1
+        assert len(first.data['tokens']) == 20
+        assert first.pagination is not None
+        call = first.pagination.next_call
+        assert 'private-' not in json.dumps(decode_cursor(call.params['cursor']))
+        last = await mcp_tools.get_token_portfolio(client, **call.params)
+        assert len(net.calls) == 2
+        assert [c['json_data']['params'] for c in net.calls] == [[WALLET, '0x1', '0x64']] * 2
+        assert [t['symbol'] for t in first.data['tokens'] + last.data['tokens']] == [
+            d['tokenSymbol'] for d in details
+        ]
+        assert last.pagination is None
+
+    @pytest.mark.parametrize(('limit', 'slices'), [(2, ['AB', 'C', 'D']), (1, list('ABCD'))])
+    @pytest.mark.parametrize('advancing', [False, True])
+    async def test_blockscout_advance_only_after_suffix(
+        self, limit: int, slices: list[str], advancing: bool
+    ) -> None:
+        boundary = {'block_number': 12, 'index': 3}
+        pages = []
+        for n in range(len(slices) - 1):
+            metadata = {'confirmations': 10 + n} if advancing else {}
+            items = [{'hash': h, **metadata} for h in 'ABC']
+            pages.append({'items': items, 'next_page_params': boundary})
+        net = FakeNetwork([*pages, {'items': [{'hash': 'D'}]}])
+        client = ChainscanClient(
+            provider='blockscout_v2', chain='ethereum', api_key='', network=net
+        )
+        params = {'address': WALLET, 'limit': limit, 'scanner': 'blockscout_v2'}
+        for n, expected in enumerate(slices, 1):
+            response = await mcp_tools.get_transactions(client, **params)
+            assert len(net.calls) == n
+            assert [tx['hash'] for tx in response.data['transactions']] == list(expected)
+            if n < len(slices):
+                params = response.pagination.next_call.params
+            else:
+                assert response.pagination is None
+        assert [c['params'] or {} for c in net.calls] == [{}] * (len(slices) - 1) + [boundary]
+        assert all(c['url'].endswith(f'/addresses/{WALLET}/transactions') for c in net.calls)
+
+    async def test_holders_exact_fit_then_oversize_then_empty(self) -> None:
+        def page(start: int, count: int) -> dict[str, Any]:
+            return {
+                'items': [
+                    {'address': {'hash': f'0x{i:040x}'}, 'value': str(i)}
+                    for i in range(start, start + count)
+                ],
+                'next_page_params': {'items_count': start + count} if count else None,
+            }
+
+        pages = [page(1, 50), page(51, 51), page(51, 51), page(102, 0)]
+        net = FakeNetwork([reply for p in pages for reply in ({'holders_count': 101}, p)])
+        client = ChainscanClient(
+            provider='blockscout_v2', chain='ethereum', api_key='', network=net
+        )
+        params = {'token_address': TOKEN, 'limit': 100, 'scanner': 'blockscout_v2'}
+        seen = []
+        for n, size in enumerate([50, 50, 1, 0], 1):
+            response = await mcp_tools.get_token_holders(client, **params)
+            assert len([c for c in net.calls if c['url'].endswith('/holders')]) == n
+            assert len(response.data['holders']) == size
+            seen.extend(h['balance_raw'] for h in response.data['holders'])
+            if size:
+                assert response.pagination.total == 101
+                assert response.pagination.items_shown == size
+                params = response.pagination.next_call.params
+            else:
+                assert response.pagination is None
+        assert seen == [str(i) for i in range(1, 102)]
+        assert [c['params'] or {} for c in net.calls[1::2]] == [
+            {},
+            {'items_count': 51},
+            {'items_count': 51},
+            {'items_count': 102},
+        ]
+
+    async def test_reject_tampering_and_changed_replay(self) -> None:
+        page = {'items': [{'hash': h} for h in 'ABC']}
+        net = FakeNetwork(
+            [
+                page,
+                {'items': [{'hash': h} for h in 'ABD']},
+                {'items': [{'hash': h} for h in 'ACB']},
+                {'items': [{'hash': 'A'}, {'hash': 'B'}, {'hash': 'C', 'value': '1'}]},
+                {'items': []},
+                {**page, 'next_page_params': {'index': 3}},
+            ]
+        )
+        client = ChainscanClient(
+            provider='blockscout_v2', chain='ethereum', api_key='', network=net
+        )
+        first = await mcp_tools.get_transactions(client, WALLET, limit=1)
+        assert first.pagination is not None
+        params = first.pagination.next_call.params
+        state = decode_cursor(params['cursor'])
+        for malformed in (
+            '!!!!' + params['cursor'],
+            encode_cursor({k: v for k, v in state.items() if k != 'mac'}),
+        ):
+            with pytest.raises(InvalidCursorError, match='start over'):
+                await mcp_tools.get_transactions(client, **{**params, 'cursor': malformed})
+        for patch in (
+            {'position': 2},
+            {'position': True},
+            {'cursor': {'index': 4}},
+            {'cursor': {'address': WALLET_OTHER}},
+        ):
+            with pytest.raises(InvalidCursorError, match='start over'):
+                await mcp_tools.get_transactions(
+                    client, **{**params, 'cursor': encode_cursor({**state, **patch})}
+                )
+        for patch in ({'address': WALLET_OTHER}, {'limit': 2}, {'chain': 'base'}):
+            with pytest.raises(InvalidCursorError, match='start over'):
+                await mcp_tools.get_transactions(client, **{**params, **patch})
+        with pytest.raises(InvalidCursorError, match='start over'):
+            await mcp_tools.get_token_portfolio(client, **params)
+        assert len(net.calls) == 1
+        for n in (2, 3, 4, 5, 6):
+            with pytest.raises(InvalidCursorError, match='start over'):
+                await mcp_tools.get_transactions(client, **params)
+            assert len(net.calls) == n
+
+
 class TestGetTransactions:
     async def test_first_page_with_cursor(self) -> None:
         client = StubClient()
@@ -913,6 +1048,40 @@ class TestTokenTools:
         holding = response.data['tokens'][0]
         assert holding['symbol'] == 'USDT'
         assert holding['balance'] == '2.5'
+
+    async def test_blockscout_portfolio_next_call_replays_wire_cursor(self) -> None:
+        continuation = {'fiat_value': '1234.56', 'items_count': 50, 'token': TOKEN, 'value': 0}
+        net = FakeNetwork(
+            [
+                {
+                    'items': [{'token': {'symbol': 'AAA'}, 'value': '1'}],
+                    'next_page_params': {
+                        **continuation,
+                        'address': WALLET_OTHER,
+                        'type': 'ERC-721',
+                        'id': 123,
+                    },
+                },
+                {'items': [{'token': {'symbol': 'BBB'}, 'value': '2'}], 'next_page_params': None},
+            ]
+        )
+        client = ChainscanClient(
+            provider='blockscout_v2', chain='ethereum', api_key='', network=net
+        )
+        first = await mcp_tools.get_token_portfolio(client, WALLET, scanner='blockscout_v2')
+        assert first.data['tokens'][0]['symbol'] == 'AAA'
+        call = first.pagination.next_call
+        assert call.tool == 'get_token_portfolio'
+        second = await mcp_tools.get_token_portfolio(client, **call.params)
+        assert net.calls[1]['url'].endswith(f'/api/v2/addresses/{WALLET}/tokens')
+        assert net.calls[1]['params'] == {'type': 'ERC-20', **continuation}
+        assert second.data['tokens'][0]['symbol'] == 'BBB'
+        assert second.pagination is None
+
+        forged = encode_cursor({'tool': call.tool, 'cursor': {'id': 123}})
+        with pytest.raises(ValueError, match='not allowed'):
+            await mcp_tools.get_token_portfolio(client, WALLET, cursor=forged)
+        assert len(net.calls) == 2
 
     async def test_token_portfolio_integer_zero_balance_survives(self) -> None:
         """A JSON-number ``0`` is a balance, not a missing field."""

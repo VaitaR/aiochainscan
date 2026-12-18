@@ -225,7 +225,7 @@ class TestRetryDuringMidIteration:
 
         call_count = [0]
 
-        page1 = {'items': [{'hash': '0x111'}], 'next_page_params': {'block': 1}}
+        page1 = {'items': [{'hash': '0x111'}], 'next_page_params': {'block_number': 1}}
         page2 = {'items': [{'hash': '0x222'}], 'next_page_params': None}
 
         async def tracked_request(*args, **kwargs):
@@ -258,7 +258,7 @@ class TestRetryExhaustion:
         """
         client, net = _make_blockscout_client(
             [
-                {'items': [{'hash': '0x111'}], 'next_page_params': {'block': 1}},
+                {'items': [{'hash': '0x111'}], 'next_page_params': {'block_number': 1}},
                 ChainscanNetworkError('All retries exhausted', retryable=True),
             ]
         )
